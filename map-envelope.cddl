@@ -1,0 +1,150 @@
+; MAP Envelope and Framing CDDL (v1)
+;
+; This file provides the CBOR Data Definition Language schema
+; for MAP frames, envelopes, and related structures, as defined
+; in draft-meyer-map-00.
+;
+; All MAP CBOR is encoded using CBOR Deterministic Encoding
+; per RFC 8949, Section 4.2.1.
+
+;-------------------------------------------------------------
+; Frame layer
+;-------------------------------------------------------------
+
+Frame = {
+  type:     uint,             ; frame type, see registry in IANA section
+  seq:      uint,             ; per-direction sequence number, monotonically increasing
+  ? credit: uint,             ; optional flow-control credit grant
+  payload:  bstr              ; frame-specific payload, also CBOR
+}
+
+;-------------------------------------------------------------
+; Control frame payloads
+;-------------------------------------------------------------
+
+ClientHello = {
+  sender_domain: tstr,
+  client_keyid:  tstr,
+  features:      [ * tstr ],
+  ? resumption:  {
+      ticket_id: bstr
+  }
+}
+
+ServerPolicy = {
+  policy_keyid:       tstr,
+  pow_required:       bool,
+  ? pow_params:       Pow,
+  token_required:     bool,
+  initial_credit:     uint,
+  max_envelope_size:  uint,
+  ? resumption_tickets: [ * Ticket ]
+}
+
+Ticket = {
+  ticket_id:      bstr,
+  encrypted_psk:  bstr,
+  expires_at:     uint,
+  transcript_hash: bstr
+}
+
+PayloadChunk = {
+  msg_id:      bstr,           ; 32 octets, BLAKE3
+  chunk_index: uint,
+  final:       bool,
+  data:        bstr
+}
+
+DeliveryResult = {
+  msg_id:     bstr,
+  outcome:    "accept" / "defer" / "reject" / "integrity_failure",
+  ? reason:   tstr,
+  ? recipients: [ * RecipientResult ]
+}
+
+RecipientResult = {
+  rcpt:     tstr,
+  outcome:  "accept" / "defer" / "reject",
+  ? reason: tstr
+}
+
+Close = {
+  code:     uint,              ; see Error Codes registry
+  ? reason: tstr
+}
+
+;-------------------------------------------------------------
+; Envelope
+;-------------------------------------------------------------
+
+Envelope = {
+  version:        1,
+  from:           tstr,        ; canonicalized sender address (RFC 5322)
+  sender_domain:  tstr,
+  to:             [ +tstr ],   ; canonicalized recipient addresses
+  msg_id:         bstr,        ; 32 octets, BLAKE3(canonical-payload)
+  payload_size:   uint,        ; total octets, pre-chunking
+  ttl:            uint,        ; seconds from `created_at`
+  created_at:     uint,        ; UNIX time, seconds
+  anti_abuse:     AntiAbuse,
+  policies:       Policies,
+  hops:           [ +Hop ],
+  sig:            Sig
+}
+
+AntiAbuse = {
+  ? pow:   Pow,
+  ? token: bstr
+}
+
+Pow = {
+  alg:        "argon2id",
+  mem_kib:    uint,
+  iters:      uint,
+  lanes:      uint,
+  challenge:  bstr,            ; server-supplied, freshness-bound
+  digest:     bstr
+}
+
+Policies = {
+  ? dsn:                     bool,
+  ? disposition:             bool,
+  ? sensitivity:             tstr,
+  ? require_mta_attestation: bool
+}
+
+Hop = {
+  domain:    tstr,             ; relay domain
+  t:         uint,             ; UNIX time received
+  keyref:    tstr,             ; MAPKEY keyid that signed this hop
+  sig:       bstr,             ; Ed25519 over canonical hop body
+  ? flags:   [ * tstr ]        ; e.g., ["smtp-gateway"]
+}
+
+Sig = {
+  alg:    "ed25519",
+  keyref: tstr,                ; MAPKEY keyid with usage=signing
+  value:  bstr
+}
+
+;-------------------------------------------------------------
+; Delivery Status Notification
+;-------------------------------------------------------------
+
+DSN = {
+  version:      1,
+  msg_id:       bstr,
+  domain:       tstr,          ; reporting domain
+  recipients:   [ +DSNRecipient ],
+  ? remote:     tstr,          ; if forwarded
+  generated_at: uint,
+  keyref:       tstr,
+  sig:          bstr
+}
+
+DSNRecipient = {
+  rcpt:           tstr,
+  status:         "delivered" / "deferred" / "failed",
+  ? reason:       tstr,
+  ? rfc3463_code: tstr
+}

@@ -1,0 +1,43 @@
+; Example MAP zone records for example.com.
+; DNSSEC signing is assumed for all records (or `dnssec=bootstrap` mode).
+
+;-------------------------------------------------------------
+; Service discovery
+;-------------------------------------------------------------
+
+; SVCB (preferred) - locates the MAP service endpoint
+_map.example.com.        3600 IN SVCB 1 map1.example.com. (
+    alpn="map1"
+    port="7654"
+    keyid="2025-10"
+)
+
+; SRV (fallback for legacy resolvers)
+_map._tcp.example.com.   3600 IN SRV  1 1 7654 map1.example.com.
+
+;-------------------------------------------------------------
+; MAPKEY records (TXT bootstrap until MAPKEY RRTYPE is allocated)
+;-------------------------------------------------------------
+
+; Server static key (X25519) - used by MAP-SRV as Noise IK responder
+_mapkey.map1.example.com. 300 IN TXT
+    "v=1; pk=BASE64URL...; alg=x25519; keyid=2025-10-srv; usage=server"
+
+; Client static key (X25519) - used by MAP-CLT as Noise IK initiator
+; Receivers validate the initiator's static key against this record.
+_mapkey.example.com.      300 IN TXT
+    "v=1; pk=BASE64URL...; alg=x25519; keyid=2025-10-clt; usage=client"
+
+; Envelope and DSN signing key (Ed25519)
+_mapkey.example.com.      300 IN TXT
+    "v=1; pk=BASE64...; alg=ed25519; keyid=2025-10-sig; usage=signing"
+
+;-------------------------------------------------------------
+; MAP-STS policy
+;-------------------------------------------------------------
+
+_map-sts.example.com.     300 IN TXT
+    "v=MAP-STS; mode=enforce; endpoint=map1.example.com;
+     pow=argon2id:mem=65536:iters=3:lanes=1;
+     token=optional; max_age=604800;
+     dnssec=strict; smtp_fallback=no"

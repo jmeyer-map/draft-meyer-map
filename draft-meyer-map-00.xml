@@ -1,0 +1,1159 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<rfc xmlns:xi="http://www.w3.org/2001/XInclude"
+     ipr="trust200902"
+     docName="draft-meyer-map-00"
+     category="std"
+     submissionType="IETF"
+     consensus="true"
+     xml:lang="en"
+     tocInclude="true"
+     symRefs="true"
+     sortRefs="true"
+     version="3">
+
+  <front>
+    <title abbrev="MAP">MAP: A Modern Asynchronous Mail Protocol</title>
+    <seriesInfo name="Internet-Draft" value="draft-meyer-map-00"/>
+
+    <author initials="J." surname="Meyer" fullname="John Meyer">
+      <address>
+        <email>jmeyer@sagosec.com</email>
+      </address>
+    </author>
+
+    <date year="2026" month="May" day="13"/>
+
+    <area>ART</area>
+    <workgroup>DISPATCH</workgroup>
+
+    <keyword>email</keyword>
+    <keyword>mail</keyword>
+    <keyword>MTA</keyword>
+    <keyword>SMTP</keyword>
+    <keyword>Noise</keyword>
+    <keyword>DNSSEC</keyword>
+    <keyword>authentication</keyword>
+    <keyword>MAP</keyword>
+
+    <abstract>
+      <t>This document specifies MAP, the Modern Asynchronous Mail Protocol, a federated store-and-forward message transfer protocol intended to coexist with, and over time replace, the Simple Mail Transfer Protocol (SMTP). MAP provides mandatory mutual authentication between Mail Transfer Agents (MTAs), uses the Domain Name System Security Extensions (DNSSEC) for authenticated service discovery and key binding, and runs a Noise IK cryptographic handshake to establish confidential, integrity-protected, replay-resistant sessions. The design preserves email's federation and store-and-forward properties while integrating anti-abuse primitives, metadata minimization, and optional end-to-end content protection into the protocol itself rather than as bolt-on layers.</t>
+    </abstract>
+  </front>
+
+  <middle>
+
+    <section anchor="intro">
+      <name>Introduction</name>
+      <t>The Simple Mail Transfer Protocol (SMTP) <xref target="RFC5321"/> was designed for a cooperative internet. It assumes that any host claiming to send mail for a domain is acting in good faith. Decades of bolt-on mechanisms (SPF <xref target="RFC7208"/>, DKIM <xref target="RFC6376"/>, DMARC <xref target="RFC7489"/>, STARTTLS, MTA-STS <xref target="RFC8461"/>, SMTP TLS Reporting <xref target="RFC8460"/>) have improved this baseline, but each addresses a specific symptom of the same structural condition: SMTP has no mandatory cryptographic authentication of the transport peer.</t>
+
+      <t>MAP takes a different approach. Instead of layering authentication above an unauthenticated transport, MAP makes mutual authentication a property of the transport itself. A MAP session cannot be established without both endpoints proving control of DNSSEC-bound static keys for their respective domains. There is no opportunistic mode, no downgrade path, and no anonymous submission. A receiver that completes a MAP handshake has a cryptographic guarantee about the identity of the sending domain.</t>
+
+      <t>MAP draws its cryptographic design from the Noise Protocol Framework <xref target="NOISE"/> and the operational lessons of WireGuard <xref target="WIREGUARD"/>: a small, fixed set of cryptographic primitives; static keys bound to identities and distributed out-of-band; mutual authentication that is impossible to disable; and a clear separation between the cryptographic core and the application framing built on top.</t>
+
+      <t>MAP preserves the properties of SMTP that make email durable infrastructure: federation across administrative boundaries, store-and-forward delivery with delayed retries, asynchronous delivery status notifications, and interoperability across heterogeneous implementations. It changes only what must change to make the transport itself trustworthy.</t>
+
+      <section anchor="scope">
+        <name>Scope and Non-Goals</name>
+        <t>This document specifies the MTA-to-MTA transfer protocol. Submission by user agents (currently SMTP Submission <xref target="RFC6409"/>, JMAP, and similar) and retrieval by user agents (IMAP, POP3, JMAP) are out of scope for this document. Future specifications may define MAP profiles for those roles. Existing submission and retrieval protocols continue to function unchanged.</t>
+        <t>MAP is an inter-domain protocol. Intra-domain mail handling (queue management, local delivery, content filtering) is implementation-defined and out of scope.</t>
+      </section>
+    </section>
+
+    <section anchor="terminology">
+      <name>Conventions and Terminology</name>
+      <t>The key words "<bcp14>MUST</bcp14>", "<bcp14>MUST NOT</bcp14>", "<bcp14>REQUIRED</bcp14>", "<bcp14>SHALL</bcp14>", "<bcp14>SHALL NOT</bcp14>", "<bcp14>SHOULD</bcp14>", "<bcp14>SHOULD NOT</bcp14>", "<bcp14>RECOMMENDED</bcp14>", "<bcp14>NOT RECOMMENDED</bcp14>", "<bcp14>MAY</bcp14>", and "<bcp14>OPTIONAL</bcp14>" in this document are to be interpreted as described in BCP 14 <xref target="RFC2119"/> <xref target="RFC8174"/> when, and only when, they appear in all capitals, as shown here.</t>
+
+      <dl>
+        <dt>MAP-SRV (MAP Server):</dt>
+        <dd>An MTA accepting inbound MAP sessions for one or more domains.</dd>
+        <dt>MAP-CLT (MAP Client):</dt>
+        <dd>An MTA initiating outbound MAP sessions on behalf of a sender domain.</dd>
+        <dt>Sender Domain:</dt>
+        <dd>The domain on whose behalf a MAP-CLT initiates a session. Identified in CLIENT_HELLO and in envelope attribution.</dd>
+        <dt>Recipient Domain:</dt>
+        <dd>The domain serviced by a MAP-SRV.</dd>
+        <dt>MAP Envelope:</dt>
+        <dd>A CBOR-encoded structure carrying per-message routing, attribution, anti-abuse proofs, policy hints, hop chain, and signature.</dd>
+        <dt>MAP Payload:</dt>
+        <dd>A MIME entity <xref target="RFC5322"/>, optionally end-to-end protected, referenced by a msg_id.</dd>
+        <dt>MAPKEY:</dt>
+        <dd>A DNS record binding a static public key to a domain endpoint, identified by a key identifier and a usage scope.</dd>
+        <dt>MAP-STS:</dt>
+        <dd>A DNS-published policy record describing service requirements, anti-abuse parameters, and enforcement mode for a recipient domain.</dd>
+        <dt>msg_id:</dt>
+        <dd>A content-addressed identifier computed as BLAKE3(canonical-payload). See <xref target="msgid"/>.</dd>
+        <dt>CDE:</dt>
+        <dd>CBOR Deterministic Encoding as defined in <xref target="RFC8949"/>, Section 4.2.1.</dd>
+      </dl>
+    </section>
+
+    <section anchor="overview">
+      <name>Protocol Overview</name>
+      <t>A MAP session proceeds in five phases.</t>
+      <ol>
+        <li><strong>Discovery.</strong> The MAP-CLT resolves SVCB or SRV records for the recipient domain to locate a MAP service endpoint, and resolves MAPKEY records to obtain the static public key for that endpoint. All records are validated under DNSSEC.</li>
+        <li><strong>Transport.</strong> The MAP-CLT opens a TCP connection to the discovered endpoint on the negotiated port.</li>
+        <li><strong>Handshake.</strong> A Noise IK handshake is performed over the TCP connection. The MAP-CLT's static public key is delivered to the MAP-SRV during the handshake. The MAP-SRV validates this key against MAPKEY records published by the sender domain. The handshake transcript is bound to a digest of the DNSSEC-validated MAPKEY RRset to prevent resolver substitution attacks.</li>
+        <li><strong>Framing.</strong> Both endpoints exchange MAP control frames over the encrypted Noise channel. The MAP-CLT submits one or more MAP Envelopes. For each envelope, the MAP-SRV either accepts, defers, or rejects per recipient, returning DELIVERY_RESULT frames.</li>
+        <li><strong>Termination or Reuse.</strong> The session may carry multiple envelope submissions. Either endpoint may issue CLOSE. Servers <bcp14>MAY</bcp14> issue session resumption tickets so subsequent deliveries from the same MAP-CLT skip the full handshake.</li>
+      </ol>
+    </section>
+
+    <section anchor="discovery">
+      <name>Discovery and DNS Records</name>
+
+      <section anchor="svcb">
+        <name>Service Binding</name>
+        <t>A recipient domain publishes one or more service binding records to advertise MAP availability. SVCB <xref target="RFC9460"/> is preferred; SRV <xref target="RFC2782"/> is supported for legacy resolvers.</t>
+
+        <artwork><![CDATA[
+_map.example.com. 3600 IN SVCB 1 map1.example.com. (
+    alpn="map1"
+    port="7654"
+    keyid="2025-10"
+)
+]]></artwork>
+
+        <t>If SVCB is unavailable:</t>
+
+        <artwork><![CDATA[
+_map._tcp.example.com. 3600 IN SRV 1 1 7654 map1.example.com.
+]]></artwork>
+
+        <t>The MAP-CLT <bcp14>MUST</bcp14> validate the SVCB or SRV response under DNSSEC. An unsigned or bogus response <bcp14>MUST</bcp14> be treated per the recipient domain's MAP-STS policy (<xref target="dnssec-fallback"/>).</t>
+
+        <t>The keyid SVCB parameter, when present, identifies the MAPKEY record version expected at the target.</t>
+      </section>
+
+      <section anchor="mapkey">
+        <name>MAPKEY Records</name>
+        <t>MAPKEY binds a static public key to a domain for use in Noise IK handshakes and signatures. Until a dedicated RRTYPE is allocated by IANA, MAPKEY is published as a TXT record on a labeled name:</t>
+
+        <artwork><![CDATA[
+_mapkey.map1.example.com. 300 IN TXT
+    "v=1; pk=BASE64URL(...); alg=ed25519; keyid=2025-10; usage=server"
+]]></artwork>
+
+        <t>After RRTYPE allocation, MAPKEY records will be published as:</t>
+
+        <artwork><![CDATA[
+_mapkey.map1.example.com. 300 IN MAPKEY
+    v=1 pk=... alg=ed25519 keyid=2025-10 usage=server
+]]></artwork>
+
+        <section anchor="mapkey-fields">
+          <name>MAPKEY Fields</name>
+          <table>
+            <thead>
+              <tr><th>Field</th><th>Description</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>v</td><td>Version. MUST be 1 for this specification.</td></tr>
+              <tr><td>pk</td><td>Base64url-encoded static public key.</td></tr>
+              <tr><td>alg</td><td>Key algorithm. ed25519 for envelope/hop signatures, x25519 for Noise transport. MUST be one of these.</td></tr>
+              <tr><td>keyid</td><td>Opaque identifier, unique per (domain, usage) pair.</td></tr>
+              <tr><td>usage</td><td>One of server, client, signing, or both.</td></tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section anchor="mapkey-usage">
+          <name>MAPKEY Usage Scopes</name>
+          <t>A domain publishes distinct MAPKEY records for distinct uses:</t>
+          <ul>
+            <li>server: X25519 static keys used by a MAP-SRV in the responder role of a Noise IK handshake.</li>
+            <li>client: X25519 static keys used by a MAP-CLT in the initiator role of a Noise IK handshake. A recipient domain <bcp14>MUST</bcp14> validate the MAP-CLT's initiator static key against the sender domain's client or both MAPKEY records.</li>
+            <li>signing: Ed25519 keys used for MAP Envelope signatures and DSN signatures.</li>
+            <li>both: Domains <bcp14>MAY</bcp14> publish a single key valid for both server and client roles when operating combined inbound and outbound MTAs.</li>
+          </ul>
+          <t>A domain <bcp14>MUST</bcp14> publish at least one signing key and at least one server key to participate in MAP. A domain that sends mail <bcp14>MUST</bcp14> also publish at least one client key. Multiple keys per usage are permitted to support rotation and load balancing.</t>
+        </section>
+      </section>
+
+      <section anchor="mapsts">
+        <name>MAP-STS Policy</name>
+        <t>A recipient domain publishes a MAP-STS record to declare enforcement mode and anti-abuse parameters:</t>
+
+        <artwork><![CDATA[
+_map-sts.example.com. 300 IN TXT
+    "v=MAP-STS; mode=enforce; endpoint=map1.example.com;
+     pow=argon2id:mem=65536:iters=3:lanes=1;
+     token=optional; max_age=604800;
+     dnssec=strict; smtp_fallback=no"
+]]></artwork>
+
+        <table>
+          <thead>
+            <tr><th>Field</th><th>Description</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>v</td><td>Version. MUST be MAP-STS.</td></tr>
+            <tr><td>mode</td><td>One of enforce, testing, none.</td></tr>
+            <tr><td>endpoint</td><td>Authoritative MAP-SRV hostname.</td></tr>
+            <tr><td>pow</td><td>Required proof-of-work parameters.</td></tr>
+            <tr><td>token</td><td>Token requirement: none, optional, required.</td></tr>
+            <tr><td>max_age</td><td>Policy cache lifetime in seconds.</td></tr>
+            <tr><td>dnssec</td><td>One of strict, bootstrap, none.</td></tr>
+            <tr><td>smtp_fallback</td><td>One of yes, no.</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section anchor="dnssec-fallback">
+        <name>DNSSEC Requirements and Bootstrap</name>
+        <t>MAP relies on DNSSEC <xref target="RFC4033"/> <xref target="RFC4034"/> <xref target="RFC4035"/> for authenticated discovery and key binding. The dependency is addressed in three modes:</t>
+        <ul>
+          <li>dnssec=strict: All MAP records for this domain <bcp14>MUST</bcp14> be DNSSEC-signed. A MAP-CLT that cannot obtain a DNSSEC-validated chain <bcp14>MUST NOT</bcp14> establish a session. Implementations <bcp14>MUST</bcp14> treat bogus or insecure responses as failure.</li>
+          <li>dnssec=bootstrap: The recipient domain is not DNSSEC-signed at the zone level, but exposes a signed bootstrap channel over HTTPS at the well-known URL https://&lt;endpoint&gt;/.well-known/map-bootstrap. The bootstrap document is a JSON Web Signature (JWS) signed by a key whose certificate chain anchors to the Web PKI. MAP-STS, MAPKEY, and SVCB equivalents are conveyed in the JWS payload. The MAP-CLT <bcp14>MUST</bcp14> verify the certificate chain, the JWS signature, and the freshness of the document before using the contained records.</li>
+          <li>dnssec=none: Discouraged. Only permitted when the recipient explicitly opts out and the MAP-CLT accepts the resulting weaker authentication guarantees. <bcp14>NOT RECOMMENDED</bcp14> for production use.</li>
+        </ul>
+        <t>A MAP-CLT <bcp14>MUST</bcp14> treat the absence of MAP-STS as dnssec=strict; smtp_fallback=yes.</t>
+      </section>
+    </section>
+
+    <section anchor="transport">
+      <name>Transport</name>
+
+      <section anchor="tcp-mti">
+        <name>TCP as Mandatory-to-Implement</name>
+        <t>The mandatory-to-implement transport for MAP is TCP. TCP provides reliable, ordered byte-stream delivery, traverses firewall and NAT configurations universally, and is the natural fit for bulk message transfer. MAP-CLT and MAP-SRV implementations <bcp14>MUST</bcp14> support TCP as the transport.</t>
+        <t>The default TCP port for MAP is TBD (to be assigned by IANA; see <xref target="iana"/>). For development, port 7654 is suggested.</t>
+      </section>
+
+      <section anchor="future-transports">
+        <name>Future Transports</name>
+        <t>QUIC <xref target="RFC9000"/> and UDP-based transports are out of scope for this version. A future specification <bcp14>MAY</bcp14> define MAP over QUIC for environments where 0-RTT resumption and connection migration provide operational benefits. Such bindings would reuse the Noise IK handshake and MAP framing layer unchanged; only the underlying transport differs.</t>
+      </section>
+
+      <section anchor="noise-over-tcp">
+        <name>Noise Channel over TCP</name>
+        <t>After TCP connection establishment, the MAP-CLT initiates a Noise IK handshake (<xref target="handshake"/>) directly over the TCP byte stream. The handshake messages are length-prefixed using two-octet network-order length fields. Once the handshake completes, all subsequent traffic is framed Noise transport messages (<xref target="framing"/>).</t>
+      </section>
+    </section>
+
+    <section anchor="handshake">
+      <name>Cryptographic Handshake</name>
+
+      <section anchor="noise-ik">
+        <name>Noise IK Pattern</name>
+        <t>MAP uses the Noise IK handshake pattern as defined in the Noise Protocol Framework <xref target="NOISE"/>. In IK, the initiator (MAP-CLT) knows the responder's (MAP-SRV's) static public key in advance, obtained from DNSSEC-validated MAPKEY records. The initiator's static public key is transmitted to the responder during the handshake.</t>
+        <t>The full Noise protocol identifier is:</t>
+        <artwork><![CDATA[Noise_IK_25519_ChaChaPoly_BLAKE2s]]></artwork>
+        <t>Implementations <bcp14>MUST</bcp14> support this identifier. Other Noise patterns are not used by MAP v1.</t>
+      </section>
+
+      <section anchor="crypto-mti">
+        <name>Cryptographic Choices (Mandatory-to-Implement)</name>
+        <table>
+          <thead>
+            <tr><th>Role</th><th>Algorithm</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Diffie-Hellman</td><td>X25519</td></tr>
+            <tr><td>AEAD cipher</td><td>ChaCha20-Poly1305</td></tr>
+            <tr><td>Hash</td><td>BLAKE2s</td></tr>
+            <tr><td>Key derivation</td><td>HKDF (per Noise framework)</td></tr>
+            <tr><td>Envelope/DSN signatures</td><td>Ed25519</td></tr>
+            <tr><td>Payload hash (msg_id)</td><td>BLAKE3</td></tr>
+            <tr><td>Optional payload encryption</td><td>HPKE or MLS</td></tr>
+            <tr><td>Proof-of-work</td><td>Argon2id</td></tr>
+          </tbody>
+        </table>
+        <t>Algorithm agility is intentionally limited. A future revision <bcp14>MAY</bcp14> introduce new identifiers; mixed-suite negotiation within a single handshake is not supported.</t>
+      </section>
+
+      <section anchor="sender-key-validation">
+        <name>Sender Static Key Validation</name>
+        <t>When a MAP-SRV completes the Noise IK handshake, it learns the initiator's static public key. Before accepting any frames, the MAP-SRV <bcp14>MUST</bcp14>:</t>
+        <ol>
+          <li>Read the sender domain from CLIENT_HELLO (<xref target="frame-client-hello"/>).</li>
+          <li>Resolve the sender domain's MAPKEY records with usage=client or usage=both.</li>
+          <li>Validate the response under DNSSEC (or accept a bootstrap response per <xref target="dnssec-fallback"/>).</li>
+          <li>Verify that the initiator's static public key appears in the validated MAPKEY set.</li>
+        </ol>
+        <t>If validation fails, the MAP-SRV <bcp14>MUST</bcp14> issue a CLOSE frame with error code SENDER_KEY_UNAUTHORIZED and terminate the connection. A MAP-SRV <bcp14>MUST NOT</bcp14> accept envelopes from an unauthenticated sender domain.</t>
+      </section>
+
+      <section anchor="channel-binding">
+        <name>Channel Binding to DNSSEC</name>
+        <t>To prevent a resolver-substitution attacker from swapping MAPKEY values between the MAP-CLT's resolution and the MAP-SRV's view of its own published records, both endpoints incorporate the DNSSEC chain into the handshake transcript.</t>
+        <t>The MAP-CLT <bcp14>MUST</bcp14> compute:</t>
+        <artwork><![CDATA[binding = BLAKE2s( DS-chain-digest || MAPKEY-RRset-digest )]]></artwork>
+        <t>where DS-chain-digest is the BLAKE2s hash of the canonical, concatenated DS records from the root through the recipient's parent zone, and MAPKEY-RRset-digest is the BLAKE2s hash of the canonical MAPKEY RRset.</t>
+        <t>This binding value <bcp14>MUST</bcp14> be included in the first encrypted payload sent by the initiator after the handshake completes. The MAP-SRV <bcp14>MUST</bcp14> independently compute the same value from its own published records and verify equality. Mismatch <bcp14>MUST</bcp14> result in CLOSE with BINDING_FAILURE.</t>
+      </section>
+
+      <section anchor="resumption">
+        <name>Session Resumption</name>
+        <t>To avoid repeated full handshakes between high-volume MTA pairs, MAP supports PSK-based session resumption.</t>
+        <t>After a successful handshake, a MAP-SRV <bcp14>MAY</bcp14> issue one or more resumption tickets to the MAP-CLT in a SERVER_POLICY frame. Each ticket contains:</t>
+        <ul>
+          <li>A ticket identifier (opaque to the client).</li>
+          <li>A pre-shared key, encrypted under a server-internal ticket-encryption key.</li>
+          <li>An expiration timestamp.</li>
+          <li>A binding to the original handshake transcript hash.</li>
+        </ul>
+        <t>To resume, the MAP-CLT initiates a Noise IK handshake using the Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s pattern, with the ticket's PSK as the psk2 input. The MAP-CLT presents the ticket identifier in its first handshake message. If the MAP-SRV cannot decrypt or validate the ticket, it <bcp14>MUST</bcp14> abort and the MAP-CLT <bcp14>MUST</bcp14> fall back to a full IK handshake.</t>
+        <t>Tickets <bcp14>MUST</bcp14> have a maximum lifetime of 24 hours. Server-internal ticket-encryption keys <bcp14>SHOULD</bcp14> be rotated daily.</t>
+      </section>
+    </section>
+
+    <section anchor="framing">
+      <name>Framing Layer</name>
+      <t>After the Noise handshake completes, both endpoints exchange MAP frames. Each frame is encrypted with the Noise transport keys.</t>
+
+      <section anchor="frame-format">
+        <name>Frame Format</name>
+        <t>Every MAP frame is a CBOR map with the following structure, encoded using CDE:</t>
+        <sourcecode type="cddl"><![CDATA[
+Frame = {
+  type:     uint,            ; frame type, see registry
+  seq:      uint,            ; per-direction sequence number
+  ? credit: uint,            ; flow-control credit grant (optional)
+  payload:  bstr             ; frame-specific payload, also CBOR
+}
+]]></sourcecode>
+        <t>The seq field begins at 0 in each direction and increments by 1 for each frame sent. Receivers <bcp14>MUST</bcp14> verify that incoming frames have monotonically increasing sequence numbers; gaps or repeats indicate protocol error and <bcp14>MUST</bcp14> trigger CLOSE with FRAMING_ERROR.</t>
+      </section>
+
+      <section anchor="flow-control">
+        <name>Flow Control</name>
+        <t>Flow control is credit-based and per-direction.</t>
+        <ul>
+          <li>After the handshake, the MAP-SRV grants the MAP-CLT an initial credit budget in the first SERVER_POLICY frame, expressed as a maximum number of in-flight bytes of envelope and payload combined.</li>
+          <li>The MAP-CLT <bcp14>MUST NOT</bcp14> send more bytes of payload data than the available credit.</li>
+          <li>The MAP-SRV grants additional credit by including a credit field in any frame it sends.</li>
+          <li>The reverse direction (server-to-client) is small and not credit-controlled in v1.</li>
+        </ul>
+      </section>
+
+      <section anchor="chunking">
+        <name>Payload Chunking</name>
+        <t>Envelopes are small (CDE-encoded envelopes <bcp14>MUST NOT</bcp14> exceed 65535 octets) and are carried in a single ENVELOPE_SUBMIT frame. Payloads can be arbitrarily large and are carried in one or more PAYLOAD_CHUNK frames.</t>
+        <t>The payload chunking rules:</t>
+        <ul>
+          <li>The MAP-CLT computes msg_id = BLAKE3(canonical-payload) over the entire payload before chunking (<xref target="msgid"/>).</li>
+          <li>Chunks are at most 16384 octets each.</li>
+          <li>Chunks for a single msg_id <bcp14>MUST</bcp14> be sent in order. Interleaving chunks of different msg_id values within one session is permitted; they are distinguished by the msg_id field in each chunk.</li>
+          <li>The MAP-SRV reassembles chunks by msg_id. After receiving the final chunk (signaled by final: true), the MAP-SRV verifies the BLAKE3 of the reassembled payload matches the msg_id. Mismatch <bcp14>MUST</bcp14> result in DELIVERY_RESULT with INTEGRITY_FAILURE and the partial payload <bcp14>MUST</bcp14> be discarded.</li>
+        </ul>
+      </section>
+    </section>
+
+    <section anchor="frames">
+      <name>Control Frames</name>
+
+      <section anchor="frame-client-hello">
+        <name>CLIENT_HELLO (type 0x01)</name>
+        <t>Sent by the MAP-CLT immediately after the Noise handshake completes.</t>
+        <sourcecode type="cddl"><![CDATA[
+ClientHello = {
+  sender_domain: tstr,
+  client_keyid:  tstr,
+  features:      [ * tstr ],
+  ? resumption:  {
+      ticket_id: bstr
+  }
+}
+]]></sourcecode>
+        <t>The client_keyid references the MAPKEY record from which the initiator static key was published. The MAP-SRV uses this to optimize MAPKEY lookup.</t>
+      </section>
+
+      <section anchor="frame-server-policy">
+        <name>SERVER_POLICY (type 0x02)</name>
+        <t>Sent by the MAP-SRV in response to CLIENT_HELLO.</t>
+        <sourcecode type="cddl"><![CDATA[
+ServerPolicy = {
+  policy_keyid:       tstr,
+  pow_required:       bool,
+  ? pow_params:       Pow,
+  token_required:     bool,
+  initial_credit:     uint,
+  max_envelope_size:  uint,
+  ? resumption_tickets: [ * Ticket ]
+}
+]]></sourcecode>
+      </section>
+
+      <section anchor="frame-envelope-submit">
+        <name>ENVELOPE_SUBMIT (type 0x03)</name>
+        <t>Carries a single MAP Envelope. The receiver responds with one DELIVERY_RESULT after all corresponding PAYLOAD_CHUNK frames have been received and verified.</t>
+      </section>
+
+      <section anchor="frame-payload-chunk">
+        <name>PAYLOAD_CHUNK (type 0x04)</name>
+        <sourcecode type="cddl"><![CDATA[
+PayloadChunk = {
+  msg_id:      bstr,
+  chunk_index: uint,
+  final:       bool,
+  data:        bstr
+}
+]]></sourcecode>
+      </section>
+
+      <section anchor="frame-delivery-result">
+        <name>DELIVERY_RESULT (type 0x05)</name>
+        <t>Per-message delivery outcome.</t>
+        <sourcecode type="cddl"><![CDATA[
+DeliveryResult = {
+  msg_id:     bstr,
+  outcome:    "accept" / "defer" / "reject" / "integrity_failure",
+  ? reason:   tstr,
+  ? recipients: [ * RecipientResult ]
+}
+
+RecipientResult = {
+  rcpt:     tstr,
+  outcome:  "accept" / "defer" / "reject",
+  ? reason: tstr
+}
+]]></sourcecode>
+      </section>
+
+      <section anchor="frame-ping-pong">
+        <name>PING (0x06) and PONG (0x07)</name>
+        <t>Liveness frames. Either party MAY issue PING; the receiver <bcp14>MUST</bcp14> respond with PONG echoing the PING's payload.</t>
+      </section>
+
+      <section anchor="frame-close">
+        <name>CLOSE (0x08)</name>
+        <t>Terminates the session.</t>
+        <sourcecode type="cddl"><![CDATA[
+Close = {
+  code:     uint,
+  ? reason: tstr
+}
+]]></sourcecode>
+        <t>Defined codes are listed in <xref target="iana"/>.</t>
+      </section>
+    </section>
+
+    <section anchor="envelope">
+      <name>Envelope and Payload</name>
+
+      <section anchor="envelope-structure">
+        <name>Envelope</name>
+        <t>The MAP Envelope is a CBOR map encoded under CDE.</t>
+        <sourcecode type="cddl"><![CDATA[
+Envelope = {
+  version:        1,
+  from:           tstr,
+  sender_domain:  tstr,
+  to:             [ +tstr ],
+  msg_id:         bstr,           ; 32 octets, BLAKE3
+  payload_size:   uint,
+  ttl:            uint,
+  created_at:     uint,
+  anti_abuse:     AntiAbuse,
+  policies:       Policies,
+  hops:           [ +Hop ],
+  sig:            Sig
+}
+]]></sourcecode>
+        <t>All timestamps are unsigned integer UNIX seconds. Addresses are encoded in their canonical UTF-8 form per <xref target="RFC5322"/> and IDNA where applicable.</t>
+      </section>
+
+      <section anchor="msgid">
+        <name>msg_id Computation</name>
+        <t>The msg_id is computed as follows:</t>
+        <ol>
+          <li>Take the payload as a MIME entity per <xref target="RFC5322"/>.</li>
+          <li>Canonicalize headers using the DKIM "relaxed" header canonicalization algorithm from <xref target="RFC6376"/>, Section 3.4.2.</li>
+          <li>Canonicalize the body using the DKIM "simple" body canonicalization algorithm from <xref target="RFC6376"/>, Section 3.4.3.</li>
+          <li>Compute BLAKE3(canonicalized-MIME).</li>
+        </ol>
+        <t>The result is the 32-octet msg_id. Implementations <bcp14>MUST</bcp14> use this canonicalization. Two implementations processing the same logical message <bcp14>MUST</bcp14> produce identical msg_id values.</t>
+      </section>
+
+      <section anchor="payload-canon">
+        <name>Payload Canonicalization</name>
+        <t>Payloads are MIME entities. Beyond the canonicalization required for msg_id computation, payloads are transferred byte-for-byte as the sender provides them. The receiver does not re-canonicalize payloads in transit.</t>
+      </section>
+
+      <section anchor="e2e">
+        <name>End-to-End Protection</name>
+        <t>Payloads <bcp14>MAY</bcp14> be end-to-end encrypted independently of the MAP transport. Two mechanisms are recognized:</t>
+        <ul>
+          <li>HPKE <xref target="RFC9180"/> for single-recipient encryption. The encapsulated key and ciphertext replace the original MIME body; outer headers indicate Content-Type: application/hpke-envelope.</li>
+          <li>MLS <xref target="RFC9420"/> for group conversations. The MLS application message replaces the body; outer headers indicate Content-Type: application/mls-message.</li>
+        </ul>
+        <t>A MAP-SRV <bcp14>MUST</bcp14> treat encrypted payloads as opaque. Server-side content filtering of encrypted payloads is impossible by construction; recipient domains that require content filtering <bcp14>MAY</bcp14> publish a MAP-STS field rejecting encrypted payloads (out of scope for v1).</t>
+      </section>
+
+      <section anchor="hop-chain">
+        <name>Hop Chain</name>
+        <t>The hops array replaces the plaintext Received: headers used in SMTP. Each entry is signed by the relay that added it.</t>
+        <sourcecode type="cddl"><![CDATA[
+Hop = {
+  domain:    tstr,
+  t:         uint,
+  keyref:    tstr,
+  sig:       bstr,
+  ? flags:   [ * tstr ]
+}
+]]></sourcecode>
+        <t>The first hop is the origin MAP-CLT's domain. Each downstream MTA prepends its own hop entry before forwarding. IP addresses are not included; only the relaying domain is recorded.</t>
+        <t>Privacy goal: the hop chain provides accountability (a forensic trail of relays) without exposing IP-level metadata to the recipient or downstream observers.</t>
+      </section>
+
+      <section anchor="envelope-sig">
+        <name>Envelope Signature</name>
+        <t>The sig field is an Ed25519 signature over the CDE encoding of the envelope with the sig field omitted. The signing key <bcp14>MUST</bcp14> be one of the sender domain's MAPKEY records with usage=signing. The keyref in the sig structure identifies which key was used.</t>
+        <sourcecode type="cddl"><![CDATA[
+Sig = {
+  alg:    "ed25519",
+  keyref: tstr,
+  value:  bstr
+}
+]]></sourcecode>
+        <t>Receivers <bcp14>MUST</bcp14> verify the envelope signature before accepting an envelope.</t>
+      </section>
+    </section>
+
+    <section anchor="delivery">
+      <name>Delivery Semantics</name>
+
+      <section anchor="snf">
+        <name>Store-and-Forward</name>
+        <t>MAP preserves SMTP-style asynchronous delivery semantics. A MAP-SRV that accepts an envelope assumes responsibility for delivery to its local recipients. Inter-MTA forwarding for forwarders, mailing lists, and similar use cases is supported by adding hop entries.</t>
+      </section>
+
+      <section anchor="dsn">
+        <name>Delivery Status Notifications</name>
+        <t>DSNs are generated for delivery failures and, when requested in the envelope policies, for successful delivery. DSNs are CBOR maps signed by the originating domain.</t>
+        <sourcecode type="cddl"><![CDATA[
+DSN = {
+  version:      1,
+  msg_id:       bstr,
+  domain:       tstr,
+  recipients:   [ +DSNRecipient ],
+  ? remote:     tstr,
+  generated_at: uint,
+  keyref:       tstr,
+  sig:          bstr
+}
+
+DSNRecipient = {
+  rcpt:           tstr,
+  status:         "delivered" / "deferred" / "failed",
+  ? reason:       tstr,
+  ? rfc3463_code: tstr
+}
+]]></sourcecode>
+        <t>DSNs are themselves delivered as MAP messages. A DSN's From: is the reporting domain's bounce address (canonically mailer-daemon@&lt;domain&gt;).</t>
+      </section>
+
+      <section anchor="retry">
+        <name>Retry Schedule</name>
+        <t>The default retry schedule for defer outcomes is:</t>
+        <artwork><![CDATA[15 minutes, 1 hour, 4 hours, 16 hours, then daily until TTL expires.]]></artwork>
+        <t>TTL defaults to 5 days unless explicitly set in the envelope.</t>
+      </section>
+
+      <section anchor="idempotence">
+        <name>Idempotence</name>
+        <t>Senders <bcp14>MUST</bcp14> be idempotent: re-submitting an envelope with the same msg_id <bcp14>MUST</bcp14> be safe. Receivers <bcp14>MUST</bcp14> maintain a dedupe cache keyed by (sender_domain, msg_id) for at least the envelope's TTL plus 24 hours, returning the cached DELIVERY_RESULT for duplicates without re-processing the payload.</t>
+      </section>
+    </section>
+
+    <section anchor="abuse">
+      <name>Anti-Abuse and Admission Control</name>
+      <t>A MAP-SRV <bcp14>MUST</bcp14> require an authenticated session. There is no anonymous submission path. A MAP-SRV <bcp14>MAY</bcp14> additionally require proof-of-work and/or receiver-issued tokens as declared in MAP-STS.</t>
+
+      <section anchor="pow">
+        <name>Memory-Hard Proof-of-Work</name>
+        <t>When required, the sender computes an Argon2id digest over a server-supplied challenge and includes the result in the envelope's anti_abuse.pow field.</t>
+        <sourcecode type="cddl"><![CDATA[
+Pow = {
+  alg:        "argon2id",
+  mem_kib:    uint,
+  iters:      uint,
+  lanes:      uint,
+  challenge:  bstr,
+  digest:     bstr
+}
+]]></sourcecode>
+        <t>The challenge <bcp14>MUST</bcp14> include a server-bound timestamp and a per-session nonce so PoW results cannot be precomputed or replayed. PoW parameters <bcp14>MUST</bcp14> result in a per-message work factor of at least 64 MiB memory and 3 iterations to materially deter botnets, while remaining tolerable for legitimate high-volume senders (single-digit milliseconds on commodity hardware).</t>
+      </section>
+
+      <section anchor="tokens">
+        <name>Receiver-Issued Tokens</name>
+        <t>A recipient domain <bcp14>MAY</bcp14> issue capability tokens to known-good senders out-of-band. Tokens are opaque to MAP and treated as bearer credentials carried in anti_abuse.token. When MAP-STS declares token=required, the MAP-SRV <bcp14>MUST</bcp14> reject envelopes without a valid token.</t>
+        <t>Token issuance, validation, and revocation are deployment-defined.</t>
+      </section>
+
+      <section anchor="dos-mitigation">
+        <name>DoS Mitigation</name>
+        <t>Beyond PoW and tokens, MAP-SRV implementations <bcp14>SHOULD</bcp14>:</t>
+        <ul>
+          <li>Rate-limit new TCP connections per source IP.</li>
+          <li>Rate-limit new Noise handshakes per source IP and per sender domain.</li>
+          <li>Track and limit concurrent sessions per sender domain.</li>
+          <li>Limit total session lifetime (default 1 hour, configurable).</li>
+          <li>Apply backpressure via the credit-based flow control rather than dropping connections, where possible.</li>
+        </ul>
+      </section>
+    </section>
+
+    <section anchor="transition">
+      <name>Transition and Coexistence</name>
+      <t>The viability of MAP depends on a clear coexistence strategy with SMTP during the indefinite period in which both protocols are operational.</t>
+
+      <section anchor="capability-discovery">
+        <name>Capability Discovery</name>
+        <t>A MAP-CLT discovers whether a recipient domain supports MAP by:</t>
+        <ol>
+          <li>Querying _map.&lt;domain&gt; SVCB and _map._tcp.&lt;domain&gt; SRV records.</li>
+          <li>Querying _map-sts.&lt;domain&gt; TXT.</li>
+          <li>Falling back to SMTP MX records if neither MAP record is present.</li>
+        </ol>
+        <t>The MAP-CLT <bcp14>SHOULD</bcp14> cache positive and negative discovery results respecting the DNS TTLs, with a minimum cache lifetime of 5 minutes for negative results to limit query load.</t>
+      </section>
+
+      <section anchor="policy-modes">
+        <name>Policy Modes</name>
+        <t>MAP-STS declares the recipient's enforcement posture:</t>
+        <ul>
+          <li>mode=enforce: The recipient requires MAP for all incoming mail. Senders that cannot establish a MAP session <bcp14>MUST NOT</bcp14> fall back to SMTP. Mail from non-MAP senders is rejected at the SMTP layer.</li>
+          <li>mode=testing: The recipient prefers MAP but tolerates SMTP fallback. Failed MAP sessions are logged via SMTP TLS Reporting <xref target="RFC8460"/> or an equivalent MAP-RPT mechanism (out of scope for v1) and may be retried via SMTP.</li>
+          <li>mode=none: MAP is offered but the recipient publishes the policy as informational only.</li>
+        </ul>
+        <t>The default behavior when MAP-STS is absent is mode=none; smtp_fallback=yes from the sender's perspective.</t>
+      </section>
+
+      <section anchor="gateways">
+        <name>MAP-to-SMTP Gateway Behavior</name>
+        <t>A gateway that accepts MAP envelopes and forwards them to SMTP downstream, or vice versa, <bcp14>MUST</bcp14>:</t>
+        <ol>
+          <li>Preserve sender attribution. A MAP envelope arriving with a verified hop chain <bcp14>MUST</bcp14> generate equivalent Received: headers on the SMTP side with a clear indication of the cryptographic origin.</li>
+          <li>Add itself to the hop chain (MAP side) or Received: chain (SMTP side).</li>
+          <li>Mark cross-protocol hops explicitly in the hop entry's optional flags field (["smtp-gateway"]) so downstream verifiers can reason about the cryptographic boundary.</li>
+          <li><bcp14>MUST NOT</bcp14> re-sign the envelope on behalf of the originating domain. Gateway signatures <bcp14>MUST</bcp14> be distinct from origin signatures.</li>
+        </ol>
+      </section>
+
+      <section anchor="hybrid">
+        <name>Hybrid Delivery Strategy</name>
+        <t>During the transition, an MTA <bcp14>SHOULD</bcp14> attempt delivery in the following order, falling back on each failure category:</t>
+        <ol>
+          <li>MAP to the recipient domain's authoritative MAP-SRV.</li>
+          <li>SMTP with MTA-STS <xref target="RFC8461"/> enforcement, if the recipient publishes such a policy.</li>
+          <li>Opportunistic SMTP with STARTTLS.</li>
+        </ol>
+        <t>A sender <bcp14>SHOULD</bcp14> record the actual delivery channel in its outgoing logs for forensic and policy analysis. A receiver <bcp14>MAY</bcp14> indicate via its DELIVERY_RESULT that future deliveries from this sender should prefer MAP.</t>
+      </section>
+    </section>
+
+    <section anchor="privacy">
+      <name>Privacy Considerations</name>
+      <t>MAP reduces several SMTP metadata exposures.</t>
+      <ul>
+        <li><strong>IP address leakage.</strong> Plaintext Received: headers in SMTP expose every relay's IP address to the recipient and to any party with access to the mailbox. MAP's hop chain records only domains, not IPs.</li>
+        <li><strong>Recipient enumeration via VRFY/EXPN.</strong> MAP does not specify recipient verification probes; recipient validity is established only by attempted submission and is not separately queryable.</li>
+        <li><strong>Network-level eavesdropping.</strong> All MAP transport is encrypted by Noise. Opportunistic downgrade is not available.</li>
+      </ul>
+      <t>Residual exposures:</t>
+      <ul>
+        <li><strong>DNS query observation.</strong> A passive observer on the path between a MAP-CLT and its resolver can learn the recipient domains being looked up. Encrypted DNS (DoT, DoH, DoQ) mitigates this.</li>
+        <li><strong>Traffic analysis.</strong> Packet timing and size patterns leak information about messages even when payloads are encrypted. Implementations <bcp14>MAY</bcp14> apply size padding and timing jitter; the protocol does not mandate these.</li>
+        <li><strong>End-to-end encrypted content.</strong> When payloads are HPKE- or MLS-encrypted, MAP servers cannot scan content for abuse. This is a deliberate property; recipients who require content scanning <bcp14>MUST</bcp14> reject encrypted payloads at policy level.</li>
+      </ul>
+      <t>Oblivious relay overlays are deferred to future work.</t>
+    </section>
+
+    <section anchor="security">
+      <name>Security Considerations</name>
+
+      <section anchor="threat-model">
+        <name>Threat Model</name>
+        <t>MAP is designed against the following adversaries:</t>
+        <ul>
+          <li><strong>Active network adversary</strong> with the ability to inject, modify, or drop packets between MAP-CLT and MAP-SRV, including TCP connection hijacking. Mitigated by Noise authentication and integrity.</li>
+          <li><strong>Resolver substitution adversary</strong> with the ability to return crafted DNS responses for the recipient domain's records. Mitigated by DNSSEC plus handshake transcript binding (<xref target="channel-binding"/>).</li>
+          <li><strong>Spoofing adversary</strong> attempting to send mail as a domain it does not control. Mitigated by mandatory sender static key validation (<xref target="sender-key-validation"/>).</li>
+          <li><strong>Replay adversary</strong> capturing valid envelopes for later replay. Mitigated by per-session Noise replay protection and application-level msg_id deduplication.</li>
+          <li><strong>Sybil adversary</strong> generating large numbers of cheap identities. Mitigated by PoW, receiver-issued tokens, and the cost of obtaining DNSSEC-signed delegations.</li>
+          <li><strong>Compromised intermediate relay</strong> participating in legitimate handoff. Detectable via hop chain analysis; an attacker who compromises a relay can still alter messages in transit, but the alteration is provably attributable.</li>
+          <li><strong>Resource-exhaustion adversary</strong> attempting to consume server CPU, memory, or state. Mitigated by stateless handshake validation, PoW escalation, and flow-control credits.</li>
+        </ul>
+        <t>MAP does not defend against:</t>
+        <ul>
+          <li>Compromise of a domain's private keys. Recovery requires key rotation via DNS update and revocation list propagation (out of scope for v1).</li>
+          <li>Compromise of the DNSSEC trust chain. MAP inherits the trust assumptions of DNSSEC.</li>
+          <li>Endpoint compromise. A compromised MTA can sign whatever its operator chooses.</li>
+        </ul>
+      </section>
+
+      <section anchor="dnssec-compromise">
+        <name>DNSSEC Compromise</name>
+        <t>If a domain's DNSSEC chain is compromised, an attacker can swap that domain's MAPKEY records and impersonate it. The handshake transcript binding (<xref target="channel-binding"/>) limits this attack to resolvers operated by or in collusion with the attacker; an off-path attacker observing the resolution cannot mount the swap. Strict DNSSEC validation with chain checks at the application layer is <bcp14>REQUIRED</bcp14>.</t>
+      </section>
+
+      <section anchor="rotation">
+        <name>Key Rotation</name>
+        <t>Keys <bcp14>SHOULD</bcp14> be rotated every 30 to 90 days. Overlap windows are achieved by publishing multiple MAPKEY records with distinct keyid values during a rotation period. A retired keyid <bcp14>MUST NOT</bcp14> be reused for new traffic but <bcp14>MAY</bcp14> continue to verify signatures on envelopes received before the rotation.</t>
+      </section>
+
+      <section anchor="replay">
+        <name>Replay</name>
+        <t>Within a session, Noise transport encryption provides per-packet replay protection. Across sessions, application-layer msg_id deduplication prevents an attacker from re-submitting captured envelopes. Receivers <bcp14>MUST</bcp14> maintain the dedupe cache for the envelope TTL plus 24 hours.</t>
+      </section>
+
+      <section anchor="dos">
+        <name>DoS</name>
+        <t>The cost asymmetries in MAP are designed to favor the receiver:</t>
+        <ul>
+          <li>Connection establishment up to and including TCP SYN-ACK is stateless on the receiver.</li>
+          <li>Initial Noise handshake message processing does not commit server state beyond a short-lived buffer.</li>
+          <li>PoW imposes cost on the sender before server state is materially allocated.</li>
+          <li>Resumption tickets shift state to the client side.</li>
+        </ul>
+      </section>
+
+      <section anchor="side-channels">
+        <name>Side Channels</name>
+        <t>Implementations <bcp14>SHOULD</bcp14> use constant-time primitives for cryptographic operations. Timing variation in CBOR parsing, signature verification, and key lookup can expose sensitive information; implementations <bcp14>SHOULD</bcp14> use formally verified or audited libraries for these operations where available.</t>
+      </section>
+    </section>
+
+    <section anchor="operations">
+      <name>Operational Considerations</name>
+
+      <section anchor="key-mgmt">
+        <name>Key Management</name>
+        <t>Domains operating MAP-SRV at scale <bcp14>SHOULD</bcp14> store static keys in HSMs or kernel keyrings. Multiple endpoints behind a load balancer <bcp14>MAY</bcp14> share a static key (with appropriate access controls) or each endpoint <bcp14>MAY</bcp14> publish its own MAPKEY record (with corresponding SVCB advertisements).</t>
+      </section>
+
+      <section anchor="anycast">
+        <name>Anycast and Load Balancing</name>
+        <t>Anycast deployments are supported. Two strategies:</t>
+        <ol>
+          <li>Shared key: All anycast nodes hold the same static private key. Simpler operationally but increases key-compromise blast radius.</li>
+          <li>Per-node key: Each node has a distinct key. The MAP-CLT picks an endpoint via SVCB; once connected, the session is sticky for its lifetime. Requires careful coordination of session state and resumption tickets if the load balancer rebalances.</li>
+        </ol>
+        <t>Either strategy is conformant.</t>
+      </section>
+
+      <section anchor="observability">
+        <name>Observability</name>
+        <t>Implementations <bcp14>SHOULD</bcp14> log:</t>
+        <ul>
+          <li>Envelope msg_id, sender domain, recipient count, outcome.</li>
+          <li>Handshake outcomes including DNSSEC validation results.</li>
+          <li>PoW verification time and acceptance rate.</li>
+          <li>Resumption ticket usage rates.</li>
+        </ul>
+        <t>Implementations <bcp14>MUST NOT</bcp14> log payload contents by default. Operators <bcp14>MAY</bcp14> enable content logging only under explicit policy with legal authorization.</t>
+      </section>
+
+      <section anchor="impl-lang">
+        <name>Implementation Language</name>
+        <t>The transport, parsing, and cryptographic code paths in a MAP implementation handle untrusted, network-supplied input. Implementations <bcp14>SHOULD</bcp14> be written in memory-safe languages, or use memory-safe abstractions over those code paths, to reduce the attack surface against malformed inputs.</t>
+      </section>
+
+      <section anchor="capacity">
+        <name>Capacity Planning</name>
+        <t>A reference MAP-SRV implementation on commodity hardware (single x86_64 socket, 16 cores) should sustain on the order of 1000 new handshakes per second and tens of thousands of envelopes per second with session resumption. PoW parameters and DNSSEC validation are the dominant per-connection costs; cache DNSSEC validations aggressively.</t>
+      </section>
+    </section>
+
+    <section anchor="iana">
+      <name>IANA Considerations</name>
+      <t>This document requests the following IANA actions.</t>
+
+      <section anchor="iana-port">
+        <name>Service Name and Port</name>
+        <table>
+          <thead>
+            <tr><th>Service Name</th><th>Transport</th><th>Port</th><th>Description</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>map</td><td>tcp</td><td>TBD</td><td>Modern Asynchronous Mail Protocol</td></tr>
+          </tbody>
+        </table>
+        <t>The suggested port is in the user range; selection is deferred to IANA assignment.</t>
+      </section>
+
+      <section anchor="iana-alpn">
+        <name>SVCB ALPN</name>
+        <t>A new SVCB ALPN parameter value map1 is registered for MAP version 1.</t>
+      </section>
+
+      <section anchor="iana-rrtype">
+        <name>DNS RRTYPE</name>
+        <t>A new DNS RRTYPE, MAPKEY, is requested for binding domain identities to static public keys. Until allocation, MAPKEY is published as a TXT record on the _mapkey.&lt;endpoint&gt; label.</t>
+      </section>
+
+      <section anchor="iana-underscore">
+        <name>Underscore Labels</name>
+        <t>The following underscore-labeled names are reserved for MAP use:</t>
+        <ul>
+          <li>_map (SVCB service discovery)</li>
+          <li>_map._tcp (SRV service discovery)</li>
+          <li>_mapkey (MAPKEY records, TXT bootstrap)</li>
+          <li>_map-sts (MAP-STS policy records)</li>
+        </ul>
+      </section>
+
+      <section anchor="iana-frames">
+        <name>MAP Frame Types Registry</name>
+        <t>A new "MAP Frame Types" registry is established with initial entries:</t>
+        <table>
+          <thead>
+            <tr><th>Code</th><th>Name</th><th>Reference</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>0x01</td><td>CLIENT_HELLO</td><td>This document</td></tr>
+            <tr><td>0x02</td><td>SERVER_POLICY</td><td>This document</td></tr>
+            <tr><td>0x03</td><td>ENVELOPE_SUBMIT</td><td>This document</td></tr>
+            <tr><td>0x04</td><td>PAYLOAD_CHUNK</td><td>This document</td></tr>
+            <tr><td>0x05</td><td>DELIVERY_RESULT</td><td>This document</td></tr>
+            <tr><td>0x06</td><td>PING</td><td>This document</td></tr>
+            <tr><td>0x07</td><td>PONG</td><td>This document</td></tr>
+            <tr><td>0x08</td><td>CLOSE</td><td>This document</td></tr>
+          </tbody>
+        </table>
+        <t>Codes 0x00 and 0x09 through 0xFF are reserved for future allocation under IETF Review.</t>
+      </section>
+
+      <section anchor="iana-errors">
+        <name>MAP Error Codes Registry</name>
+        <t>A new "MAP Error Codes" registry is established with initial entries:</t>
+        <table>
+          <thead>
+            <tr><th>Code</th><th>Name</th><th>Description</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>1</td><td>PROTOCOL_ERROR</td><td>Generic protocol violation</td></tr>
+            <tr><td>2</td><td>FRAMING_ERROR</td><td>Frame structure or sequence error</td></tr>
+            <tr><td>3</td><td>BINDING_FAILURE</td><td>Handshake transcript binding mismatch</td></tr>
+            <tr><td>4</td><td>SENDER_KEY_UNAUTHORIZED</td><td>Initiator static key not in sender MAPKEY set</td></tr>
+            <tr><td>5</td><td>DNSSEC_FAILURE</td><td>DNSSEC validation failed</td></tr>
+            <tr><td>6</td><td>POLICY_FAILURE</td><td>MAP-STS policy not satisfied</td></tr>
+            <tr><td>7</td><td>POW_INSUFFICIENT</td><td>Proof-of-work failed or absent</td></tr>
+            <tr><td>8</td><td>TOKEN_INVALID</td><td>Required token missing or invalid</td></tr>
+            <tr><td>9</td><td>INTEGRITY_FAILURE</td><td>Payload hash mismatch</td></tr>
+            <tr><td>10</td><td>QUOTA_EXCEEDED</td><td>Sender exceeded receiver quota</td></tr>
+            <tr><td>11</td><td>TICKET_INVALID</td><td>Resumption ticket unrecognized or expired</td></tr>
+            <tr><td>12</td><td>INTERNAL_ERROR</td><td>Server-side error</td></tr>
+          </tbody>
+        </table>
+      </section>
+    </section>
+
+  </middle>
+
+  <back>
+
+    <references>
+      <name>References</name>
+
+      <references>
+        <name>Normative References</name>
+        <reference anchor="RFC2119" target="https://www.rfc-editor.org/info/rfc2119">
+          <front>
+            <title>Key words for use in RFCs to Indicate Requirement Levels</title>
+            <author initials="S." surname="Bradner" fullname="S. Bradner"><organization/></author>
+            <date year="1997" month="March"/>
+          </front>
+          <seriesInfo name="BCP" value="14"/>
+          <seriesInfo name="RFC" value="2119"/>
+        </reference>
+        <reference anchor="RFC8174" target="https://www.rfc-editor.org/info/rfc8174">
+          <front>
+            <title>Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words</title>
+            <author initials="B." surname="Leiba" fullname="B. Leiba"><organization/></author>
+            <date year="2017" month="May"/>
+          </front>
+          <seriesInfo name="BCP" value="14"/>
+          <seriesInfo name="RFC" value="8174"/>
+        </reference>
+        <reference anchor="RFC4033" target="https://www.rfc-editor.org/info/rfc4033">
+          <front>
+            <title>DNS Security Introduction and Requirements</title>
+            <author initials="R." surname="Arends" fullname="R. Arends"><organization/></author>
+            <date year="2005" month="March"/>
+          </front>
+          <seriesInfo name="RFC" value="4033"/>
+        </reference>
+        <reference anchor="RFC4034" target="https://www.rfc-editor.org/info/rfc4034">
+          <front>
+            <title>Resource Records for the DNS Security Extensions</title>
+            <author initials="R." surname="Arends" fullname="R. Arends"><organization/></author>
+            <date year="2005" month="March"/>
+          </front>
+          <seriesInfo name="RFC" value="4034"/>
+        </reference>
+        <reference anchor="RFC4035" target="https://www.rfc-editor.org/info/rfc4035">
+          <front>
+            <title>Protocol Modifications for the DNS Security Extensions</title>
+            <author initials="R." surname="Arends" fullname="R. Arends"><organization/></author>
+            <date year="2005" month="March"/>
+          </front>
+          <seriesInfo name="RFC" value="4035"/>
+        </reference>
+        <reference anchor="RFC8949" target="https://www.rfc-editor.org/info/rfc8949">
+          <front>
+            <title>Concise Binary Object Representation (CBOR)</title>
+            <author initials="C." surname="Bormann" fullname="C. Bormann"><organization/></author>
+            <author initials="P." surname="Hoffman" fullname="P. Hoffman"><organization/></author>
+            <date year="2020" month="December"/>
+          </front>
+          <seriesInfo name="STD" value="94"/>
+          <seriesInfo name="RFC" value="8949"/>
+        </reference>
+        <reference anchor="RFC9460" target="https://www.rfc-editor.org/info/rfc9460">
+          <front>
+            <title>Service Binding and Parameter Specification via the DNS (SVCB and HTTPS Resource Records)</title>
+            <author initials="B." surname="Schwartz" fullname="B. Schwartz"><organization/></author>
+            <date year="2023" month="November"/>
+          </front>
+          <seriesInfo name="RFC" value="9460"/>
+        </reference>
+        <reference anchor="RFC9180" target="https://www.rfc-editor.org/info/rfc9180">
+          <front>
+            <title>Hybrid Public Key Encryption</title>
+            <author initials="R." surname="Barnes" fullname="R. Barnes"><organization/></author>
+            <date year="2022" month="February"/>
+          </front>
+          <seriesInfo name="RFC" value="9180"/>
+        </reference>
+      </references>
+
+      <references>
+        <name>Informative References</name>
+        <reference anchor="RFC2782" target="https://www.rfc-editor.org/info/rfc2782">
+          <front>
+            <title>A DNS RR for specifying the location of services (DNS SRV)</title>
+            <author initials="A." surname="Gulbrandsen" fullname="A. Gulbrandsen"><organization/></author>
+            <date year="2000" month="February"/>
+          </front>
+          <seriesInfo name="RFC" value="2782"/>
+        </reference>
+        <reference anchor="RFC5321" target="https://www.rfc-editor.org/info/rfc5321">
+          <front>
+            <title>Simple Mail Transfer Protocol</title>
+            <author initials="J." surname="Klensin" fullname="J. Klensin"><organization/></author>
+            <date year="2008" month="October"/>
+          </front>
+          <seriesInfo name="RFC" value="5321"/>
+        </reference>
+        <reference anchor="RFC5322" target="https://www.rfc-editor.org/info/rfc5322">
+          <front>
+            <title>Internet Message Format</title>
+            <author initials="P." surname="Resnick" fullname="P. Resnick"><organization/></author>
+            <date year="2008" month="October"/>
+          </front>
+          <seriesInfo name="RFC" value="5322"/>
+        </reference>
+        <reference anchor="RFC6376" target="https://www.rfc-editor.org/info/rfc6376">
+          <front>
+            <title>DomainKeys Identified Mail (DKIM) Signatures</title>
+            <author initials="D." surname="Crocker" fullname="D. Crocker"><organization/></author>
+            <date year="2011" month="September"/>
+          </front>
+          <seriesInfo name="RFC" value="6376"/>
+        </reference>
+        <reference anchor="RFC6409" target="https://www.rfc-editor.org/info/rfc6409">
+          <front>
+            <title>Message Submission for Mail</title>
+            <author initials="R." surname="Gellens" fullname="R. Gellens"><organization/></author>
+            <date year="2011" month="November"/>
+          </front>
+          <seriesInfo name="RFC" value="6409"/>
+        </reference>
+        <reference anchor="RFC7208" target="https://www.rfc-editor.org/info/rfc7208">
+          <front>
+            <title>Sender Policy Framework (SPF)</title>
+            <author initials="S." surname="Kitterman" fullname="S. Kitterman"><organization/></author>
+            <date year="2014" month="April"/>
+          </front>
+          <seriesInfo name="RFC" value="7208"/>
+        </reference>
+        <reference anchor="RFC7489" target="https://www.rfc-editor.org/info/rfc7489">
+          <front>
+            <title>Domain-based Message Authentication, Reporting, and Conformance (DMARC)</title>
+            <author initials="M." surname="Kucherawy" fullname="M. Kucherawy"><organization/></author>
+            <date year="2015" month="March"/>
+          </front>
+          <seriesInfo name="RFC" value="7489"/>
+        </reference>
+        <reference anchor="RFC8460" target="https://www.rfc-editor.org/info/rfc8460">
+          <front>
+            <title>SMTP TLS Reporting</title>
+            <author initials="D." surname="Margolis" fullname="D. Margolis"><organization/></author>
+            <date year="2018" month="September"/>
+          </front>
+          <seriesInfo name="RFC" value="8460"/>
+        </reference>
+        <reference anchor="RFC8461" target="https://www.rfc-editor.org/info/rfc8461">
+          <front>
+            <title>SMTP MTA Strict Transport Security (MTA-STS)</title>
+            <author initials="D." surname="Margolis" fullname="D. Margolis"><organization/></author>
+            <date year="2018" month="September"/>
+          </front>
+          <seriesInfo name="RFC" value="8461"/>
+        </reference>
+        <reference anchor="RFC9000" target="https://www.rfc-editor.org/info/rfc9000">
+          <front>
+            <title>QUIC: A UDP-Based Multiplexed and Secure Transport</title>
+            <author initials="J." surname="Iyengar" fullname="J. Iyengar"><organization/></author>
+            <date year="2021" month="May"/>
+          </front>
+          <seriesInfo name="RFC" value="9000"/>
+        </reference>
+        <reference anchor="RFC9420" target="https://www.rfc-editor.org/info/rfc9420">
+          <front>
+            <title>The Messaging Layer Security (MLS) Protocol</title>
+            <author initials="R." surname="Barnes" fullname="R. Barnes"><organization/></author>
+            <date year="2023" month="July"/>
+          </front>
+          <seriesInfo name="RFC" value="9420"/>
+        </reference>
+        <reference anchor="NOISE" target="https://noiseprotocol.org/noise.html">
+          <front>
+            <title>The Noise Protocol Framework</title>
+            <author initials="T." surname="Perrin" fullname="Trevor Perrin"><organization/></author>
+            <date year="2018" month="July"/>
+          </front>
+        </reference>
+        <reference anchor="WIREGUARD" target="https://www.wireguard.com/papers/wireguard.pdf">
+          <front>
+            <title>WireGuard: Next Generation Kernel Network Tunnel</title>
+            <author initials="J." surname="Donenfeld" fullname="Jason A. Donenfeld"><organization/></author>
+            <date year="2017"/>
+          </front>
+        </reference>
+      </references>
+    </references>
+
+    <section anchor="appendix-state">
+      <name>State Machine (Informative)</name>
+      <artwork><![CDATA[
+CLIENT                                         SERVER
+  | discover SVCB / MAPKEY (DNSSEC validated)    |
+  |--------------------------------------------->|
+  |    TCP SYN / SYN-ACK / ACK                   |
+  |<-------------------------------------------->|
+  |    Noise IK message 1 (-> e, es, s, ss)      |
+  |--------------------------------------------->|
+  |    Noise IK message 2 (<- e, ee, se)         |
+  |<---------------------------------------------|
+  |    transcript binding (in first encrypted)   |
+  |--------------------------------------------->|
+  |    CLIENT_HELLO                              |
+  |--------------------------------------------->|
+  |    SERVER_POLICY  (credit grant, tickets)    |
+  |<---------------------------------------------|
+  |    ENVELOPE_SUBMIT                           |
+  |--------------------------------------------->|
+  |    PAYLOAD_CHUNK [chunk_index 0..n, final]   |
+  |--------------------------------------------->|
+  |    DELIVERY_RESULT                           |
+  |<---------------------------------------------|
+  |    (loop: more ENVELOPE_SUBMIT)              |
+  |    ...                                       |
+  |    CLOSE                                     |
+  |--------------------------------------------->|
+]]></artwork>
+    </section>
+
+    <section anchor="appendix-cddl">
+      <name>CDDL for MAP Envelope (v1)</name>
+      <sourcecode type="cddl"><![CDATA[
+Envelope = {
+  version:        1,
+  from:           tstr,
+  sender_domain:  tstr,
+  to:             [ +tstr ],
+  msg_id:         bstr,            ; 32 octets, BLAKE3
+  payload_size:   uint,
+  ttl:            uint,
+  created_at:     uint,
+  anti_abuse:     AntiAbuse,
+  policies:       Policies,
+  hops:           [ +Hop ],
+  sig:            Sig
+}
+
+AntiAbuse = {
+  ? pow:   Pow,
+  ? token: bstr
+}
+
+Pow = {
+  alg:        "argon2id",
+  mem_kib:    uint,
+  iters:      uint,
+  lanes:      uint,
+  challenge:  bstr,
+  digest:     bstr
+}
+
+Policies = {
+  ? dsn:                     bool,
+  ? disposition:             bool,
+  ? sensitivity:             tstr,
+  ? require_mta_attestation: bool
+}
+
+Hop = {
+  domain:   tstr,
+  t:        uint,
+  keyref:   tstr,
+  sig:      bstr,
+  ? flags:  [ * tstr ]
+}
+
+Sig = {
+  alg:    "ed25519",
+  keyref: tstr,
+  value:  bstr
+}
+]]></sourcecode>
+    </section>
+
+    <section anchor="appendix-examples">
+      <name>Example Zone Records</name>
+      <artwork><![CDATA[
+; SVCB service discovery
+_map.example.com.        3600 IN SVCB 1 map1.example.com. (
+    alpn="map1"
+    port="7654"
+    keyid="2025-10"
+)
+
+; SRV fallback
+_map._tcp.example.com.   3600 IN SRV  1 1 7654 map1.example.com.
+
+; Server static key (X25519, for Noise transport)
+_mapkey.map1.example.com. 300 IN TXT
+    "v=1; pk=BASE64URL...; alg=x25519; keyid=2025-10-srv; usage=server"
+
+; Client static key (X25519, for outbound Noise)
+_mapkey.example.com.      300 IN TXT
+    "v=1; pk=BASE64URL...; alg=x25519; keyid=2025-10-clt; usage=client"
+
+; Envelope and DSN signing key (Ed25519)
+_mapkey.example.com.      300 IN TXT
+    "v=1; pk=BASE64...; alg=ed25519; keyid=2025-10-sig; usage=signing"
+
+; Policy
+_map-sts.example.com.     300 IN TXT
+    "v=MAP-STS; mode=enforce; endpoint=map1.example.com;
+     pow=argon2id:mem=65536:iters=3:lanes=1;
+     token=optional; max_age=604800;
+     dnssec=strict; smtp_fallback=no"
+]]></artwork>
+    </section>
+
+    <section anchor="acknowledgments" numbered="false">
+      <name>Acknowledgments</name>
+      <t>Initial design work on this protocol began in October 2025; this document is the first public draft.</t>
+      <t>The cryptographic design of MAP draws on the Noise Protocol Framework by Trevor Perrin and the operational lessons of WireGuard by Jason A. Donenfeld. Authentication and policy mechanisms build on the foundation laid by SPF, DKIM, DMARC, MTA-STS, and SMTP TLS Reporting working groups over more than two decades.</t>
+    </section>
+
+  </back>
+</rfc>
