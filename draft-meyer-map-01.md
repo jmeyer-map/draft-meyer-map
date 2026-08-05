@@ -140,6 +140,8 @@ informative:
     title: "Hybrid key exchange in TLS 1.3 (draft-ietf-tls-hybrid-design)"
     target: https://datatracker.ietf.org/doc/draft-ietf-tls-hybrid-design/
     date: 2024
+---
+
 --- abstract
 
 This document specifies MAP, the Modern Asynchronous Mail Protocol, a federated store-and-forward message transfer protocol intended to coexist with, and over time replace, the Simple Mail Transfer Protocol (SMTP). MAP provides mandatory mutual authentication between Mail Transfer Agents (MTAs) and runs a Noise-based cryptographic handshake to establish confidential, integrity-protected, replay-resistant sessions. Authenticated service discovery and key binding are established either through the Domain Name System Security Extensions (DNSSEC) or, as an alternative that removes the hard dependency on DNSSEC, through a public append-only transparency log. Cryptographic algorithms are organized into named cipher suites, selected out of band and bound into the handshake transcript so that agility is provided without exposing the protocol to downgrade attacks; a classical suite is specified as mandatory to implement, and a FIPS-validated suite and a hybrid post-quantum suite are reserved but not yet completely specified. The design preserves email's federation and store-and-forward properties while integrating anti-abuse primitives, metadata minimization, and optional end-to-end content protection into the protocol itself rather than as bolt-on layers. This revision is an early specification with no interoperable implementations; known defects and unfinished mechanisms are enumerated within it.
