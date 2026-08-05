@@ -1,43 +1,54 @@
 ; Example MAP zone records for example.com.
-; DNSSEC signing is assumed for all records (or `dnssec=bootstrap` mode).
+; Key bindings are assumed to be trust-anchored (DNSSEC, transparency, or bootstrap).
+;
+; Verified to load with `named-checkzone` when combined with a SOA and NS record.
+;
+; Each TXT value below is a single character-string, kept under the 255-octet
+; limit. This avoids the publisher-dependent split that a parenthesized
+; multi-line TXT record produces (see draft Section 4.2.3).
 
 ;-------------------------------------------------------------
 ; Service discovery
 ;-------------------------------------------------------------
 
-; SVCB (preferred) - locates the MAP service endpoint
-_map.example.com.        3600 IN SVCB 1 map1.example.com. (
-    alpn="map1"
-    port="7654"
-    keyid="2025-10"
-)
+; SVCB (preferred) - locates the MAP service endpoint.
+; mapver and keyid have no IANA SvcParamKey allocation yet, so they are
+; shown here in private-use form: key65280=mapver, key65281=keyid.
+_map.example.com.         3600 IN SVCB 1 map1.example.com. (
+                                  port=7654
+                                  key65280="1"
+                                  key65281="2025-10-srv" )
 
 ; SRV (fallback for legacy resolvers)
-_map._tcp.example.com.   3600 IN SRV  1 1 7654 map1.example.com.
+_map._tcp.example.com.    3600 IN SRV  1 1 7654 map1.example.com.
 
 ;-------------------------------------------------------------
 ; MAPKEY records (TXT bootstrap until MAPKEY RRTYPE is allocated)
 ;-------------------------------------------------------------
 
+; Query names are fixed by draft Section 4.2: a `server` key is published at
+; _mapkey.<endpoint-hostname>, because it belongs to a service endpoint, while
+; `client` and `signing` keys are published at _mapkey.<domain>, because they
+; identify the domain and a receiver resolving them has no endpoint to work
+; from. `pk` is base64url without padding (RFC 4648, Section 5).
+
 ; Server static key (X25519) - used by MAP-SRV as Noise IK responder
-_mapkey.map1.example.com. 300 IN TXT
-    "v=1; pk=BASE64URL...; alg=x25519; keyid=2025-10-srv; usage=server"
+_mapkey.map1.example.com.  300 IN TXT "v=1; pk=BASE64URL...; alg=x25519; keyid=2025-10-srv; usage=server"
 
 ; Client static key (X25519) - used by MAP-CLT as Noise IK initiator
 ; Receivers validate the initiator's static key against this record.
-_mapkey.example.com.      300 IN TXT
-    "v=1; pk=BASE64URL...; alg=x25519; keyid=2025-10-clt; usage=client"
+_mapkey.example.com.       300 IN TXT "v=1; pk=BASE64URL...; alg=x25519; keyid=2025-10-clt; usage=client"
 
-; Envelope and DSN signing key (Ed25519)
-_mapkey.example.com.      300 IN TXT
-    "v=1; pk=BASE64...; alg=ed25519; keyid=2025-10-sig; usage=signing"
+; Envelope, hop, and DSN signing key (Ed25519)
+_mapkey.example.com.       300 IN TXT "v=1; pk=BASE64URL...; alg=ed25519; keyid=2025-10-sig; usage=signing"
 
 ;-------------------------------------------------------------
 ; MAP-STS policy
 ;-------------------------------------------------------------
 
-_map-sts.example.com.     300 IN TXT
-    "v=MAP-STS; mode=enforce; endpoint=map1.example.com;
-     pow=argon2id:mem=65536:iters=3:lanes=1;
-     token=optional; max_age=604800;
-     dnssec=strict; smtp_fallback=no"
+; `suites` carries registered suite identifiers verbatim and case-sensitively
+; (draft Section 6.2). MAP-SUITE-1 is the only suite the draft specifies
+; completely; MAP-SUITE-FIPS and MAP-SUITE-PQ are Provisional and must not be
+; advertised yet. A domain supporting several lists them comma-separated,
+; strongest first.
+_map-sts.example.com.      300 IN TXT "v=MAP-STS; mode=enforce; endpoint=map1.example.com; trust=dnssec; dnssec=strict; suites=MAP-SUITE-1; pow=argon2id:mem=65536:iters=3:lanes=4; token=optional; max_age=604800; smtp_fallback=no"

@@ -2,17 +2,21 @@
 ;
 ; This file provides the CBOR Data Definition Language schema
 ; for MAP frames, envelopes, and related structures, as defined
-; in draft-meyer-map-00.
+; in draft-meyer-map-01.
 ;
-; All MAP CBOR is encoded using CBOR Deterministic Encoding
-; per RFC 8949, Section 4.2.1.
+; All MAP CBOR is encoded under MAP Deterministic Encoding (MDE):
+; the core deterministic encoding requirements of RFC 8949,
+; Section 4.2.1, plus a prohibition on duplicate map keys.
+; Receivers reject anything that is not MDE. See draft Section 2.
 
 ;-------------------------------------------------------------
 ; Frame layer
 ;-------------------------------------------------------------
 
+; One Frame is exactly one Noise transport message; its MDE encoding
+; must not exceed 65519 octets. See draft Section 5.3.
 Frame = {
-  type:     uint,             ; frame type, see registry in IANA section
+  type:     uint,             ; 0..255, frame type, see registry in IANA section
   seq:      uint,             ; per-direction sequence number, monotonically increasing
   ? credit: uint,             ; optional flow-control credit grant
   payload:  bstr              ; frame-specific payload, also CBOR
@@ -25,7 +29,7 @@ Frame = {
 ClientHello = {
   sender_domain: tstr,
   client_keyid:  tstr,
-  features:      [ * tstr ],
+  ? features:    [ * tstr ],   ; optional capability hints; unknown values ignored
   ? resumption:  {
       ticket_id: bstr
   }
@@ -34,29 +38,34 @@ ClientHello = {
 ServerPolicy = {
   policy_keyid:       tstr,
   pow_required:       bool,
-  ? pow_params:       Pow,
+  ? pow_params:       PowChallenge,   ; parameters + challenge, no digest
   token_required:     bool,
   initial_credit:     uint,
-  max_envelope_size:  uint,
+  max_envelope_size:  uint,           ; <= 65000, see draft Section 7.3
   ? resumption_tickets: [ * Ticket ]
 }
 
+; Resumption does not work as specified in this revision; see draft
+; Sections 6.5 and 17. Implementations SHOULD NOT offer or accept tickets.
 Ticket = {
-  ticket_id:      bstr,
-  encrypted_psk:  bstr,
-  expires_at:     uint,
+  ticket_id:       bstr,
+  encrypted_psk:   bstr,
+  expires_at:      uint,
   transcript_hash: bstr
 }
 
 PayloadChunk = {
-  msg_id:      bstr,           ; 32 octets, BLAKE3
+  msg_id:      bstr .size 32,  ; BLAKE3
   chunk_index: uint,
   final:       bool,
   data:        bstr
 }
 
+; Keyed on envelope_id, not msg_id: several envelopes on one session may
+; share a payload and therefore a msg_id. See draft Sections 7.3 and 8.5.
 DeliveryResult = {
-  msg_id:     bstr,
+  envelope_id: bstr .size 32,  ; BLAKE3
+  ? msg_id:    bstr,           ; echoed for correlation only
   outcome:    "accept" / "defer" / "reject" / "integrity_failure",
   ? reason:   tstr,
   ? recipients: [ * RecipientResult ]
@@ -77,34 +86,52 @@ Close = {
 ; Envelope
 ;-------------------------------------------------------------
 
-Envelope = {
+; The signed fields are factored into a group so that the envelope and the
+; signature input cannot drift apart. `sig`, `hops`, and `anti_abuse` are
+; excluded from the signature because they change in transit or per
+; connection. Field order here is immaterial: MDE sorts map keys.
+envelope-signed-fields = (
   version:        1,
-  from:           tstr,        ; canonicalized sender address (RFC 5322)
-  sender_domain:  tstr,
-  to:             [ +tstr ],   ; canonicalized recipient addresses
-  msg_id:         bstr,        ; 32 octets, BLAKE3(canonical-payload)
+  from:           tstr,        ; canonicalized address, draft Section 9.1
+  sender_domain:  tstr,        ; MUST equal the authenticated session identity
+  to:             [ +tstr ],   ; canonicalized, sorted bytewise, no
+                               ; duplicates; draft Section 9.1
+  msg_id:         bstr .size 32,  ; BLAKE3, draft Section 9.2
   payload_size:   uint,        ; total octets, pre-chunking
   ttl:            uint,        ; seconds from `created_at`
   created_at:     uint,        ; UNIX time, seconds
+  policies:       Policies
+)
+
+Envelope = {
+  envelope-signed-fields,
   anti_abuse:     AntiAbuse,
-  policies:       Policies,
   hops:           [ +Hop ],
   sig:            Sig
 }
+
+; envelope_id = BLAKE3 over the MDE encoding of this, 32 octets.
+; Also the second element of EnvelopeSigInput. Draft Section 10.4.
+SignedEnvelope = { envelope-signed-fields }
 
 AntiAbuse = {
   ? pow:   Pow,
   ? token: bstr
 }
 
-Pow = {
+; Argon2id inputs are fixed by draft Section 11.1: password = envelope_id,
+; salt = challenge (>= 16 octets), version 0x13, 32-octet tag. A verifier
+; uses the parameters it issued, never those in the received Pow.
+PowParams = (
   alg:        "argon2id",
-  mem_kib:    uint,
-  iters:      uint,
-  lanes:      uint,
-  challenge:  bstr,            ; server-supplied, freshness-bound
-  digest:     bstr
-}
+  mem_kib:    uint .ge 65536,   ; kibibytes, draft Section 11.1
+  iters:      uint .ge 3,
+  lanes:      uint .ge 4,
+  challenge:  bstr             ; server-supplied, freshness-bound
+)
+
+PowChallenge = { PowParams }         ; MAP-SRV -> MAP-CLT, in SERVER_POLICY
+Pow = { PowParams, digest: bstr .size 32 }    ; MAP-CLT -> MAP-SRV, in the envelope
 
 Policies = {
   ? dsn:                     bool,
@@ -113,34 +140,78 @@ Policies = {
   ? require_mta_attestation: bool
 }
 
-Hop = {
+; hops[0] is the origin; each relay appends. See draft Section 9.5.
+hop-signed-fields = (
   domain:    tstr,             ; relay domain
   t:         uint,             ; UNIX time received
   keyref:    tstr,             ; MAPKEY keyid that signed this hop
-  sig:       bstr,             ; Ed25519 over canonical hop body
   ? flags:   [ * tstr ]        ; e.g., ["smtp-gateway"]
+)
+
+Hop = {
+  hop-signed-fields,
+  sig:       bstr              ; over HopSigInput, below
 }
 
+SignedHop = { hop-signed-fields }
+
 Sig = {
-  alg:    "ed25519",
-  keyref: tstr,                ; MAPKEY keyid with usage=signing
-  value:  bstr
+  alg:    tstr,                ; "ed25519" / "ecdsa-p384" / "ml-dsa-65" (per signing key's suite)
+  keyref: tstr,                ; MAPKEY keyid with usage=signing, resolved
+                               ; against the envelope's own sender_domain
+  value:  bstr                 ; over EnvelopeSigInput, below
 }
+
+;-------------------------------------------------------------
+; Signature inputs
+;
+; One signing key produces all three signatures, so each signed
+; input is an MDE array led by a context label unique to the
+; object being signed. See draft Section 9.7.
+;-------------------------------------------------------------
+
+; The structure being signed is embedded directly as a CBOR map, not
+; wrapped in a byte string; there is no second layer of encoding.
+
+EnvelopeSigInput = [
+  "MAP/1 envelope",
+  SignedEnvelope
+]
+
+HopSigInput = [
+  "MAP/1 hop",
+  SignedHop,
+  bstr,                        ; envelope_id, 32 octets
+  bstr                         ; BLAKE3 over MDE of hops[0..i-1], 32 octets
+]
+
+DSNSigInput = [
+  "MAP/1 dsn",
+  SignedDSN
+]
 
 ;-------------------------------------------------------------
 ; Delivery Status Notification
 ;-------------------------------------------------------------
 
-DSN = {
+; Carried as a MIME payload with Content-Type application/map-dsn+cbor.
+; See draft Section 10.2.
+dsn-signed-fields = (
   version:      1,
   msg_id:       bstr,
   domain:       tstr,          ; reporting domain
   recipients:   [ +DSNRecipient ],
   ? remote:     tstr,          ; if forwarded
   generated_at: uint,
-  keyref:       tstr,
-  sig:          bstr
+  keyref:       tstr           ; signing MAPKEY of `domain`
+)
+
+DSN = {
+  dsn-signed-fields,
+  sig:          bstr           ; over DSNSigInput, above
 }
+
+SignedDSN = { dsn-signed-fields }
 
 DSNRecipient = {
   rcpt:           tstr,
